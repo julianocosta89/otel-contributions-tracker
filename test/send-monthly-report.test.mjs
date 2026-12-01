@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { monthWindow, monthLabel, computeGrowth, escapeHtml, dayAfter, contributorKey } from '../scripts/send-monthly-report.mjs';
+import { monthWindow, monthLabel, computeGrowth, escapeHtml, dayAfter, contributorKey, companyDuringWindow } from '../scripts/send-monthly-report.mjs';
 
 // ── monthWindow ──────────────────────────────────────────────────────────────
 
@@ -129,4 +129,19 @@ test('contributorKey: sorts multiple handles so order in the source data does no
 test('contributorKey: empty for a contributor with no handles', () => {
   assert.equal(contributorKey({ githubHandleArray: [] }), '');
   assert.equal(contributorKey({}), '');
+});
+
+// ── companyDuringWindow ─────────────────────────────────────────────────────
+
+test('companyDuringWindow: single gitdm range in window wins over current employer', () => {
+  const ranges = [{ company: 'Datadog Inc', from: '2024-01-08', until: '2026-11-01' }];
+  assert.equal(companyDuringWindow(ranges, { company: 'Dash0 Inc.' }), 'Datadog Inc');
+});
+
+test('companyDuringWindow: no gitdm range falls back to current affiliation', () => {
+  assert.equal(companyDuringWindow([], { company: 'dash0hq', source: 'github' }), 'dash0hq');
+});
+
+test('companyDuringWindow: no affiliation at all returns null', () => {
+  assert.equal(companyDuringWindow([], null), null);
 });

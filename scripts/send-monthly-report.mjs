@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 /**
- * Sends a monthly Datadog Inc. contribution report email via Resend.
+ * Sends a monthly Dash0 contribution report email via Resend.
  *
  * Queries LF Insights for the previous full calendar month, attributes
- * contributions to Datadog Inc. using the same gitdm/GitHub-profile
+ * contributions to Dash0 using the same gitdm/GitHub-profile
  * affiliation logic the web app uses, and emails a summary: MoM growth,
  * every active contributor (with their own MoM contribution change),
  * contribution concentration, leadership-role count, and repository coverage.
  *
- * A small snapshot (data/reports/datadog-monthly-report.json) is written
+ * A small snapshot (data/reports/dash0-monthly-report.json) is written
  * after each successful send so the next run can compute month-over-month
  * deltas without re-querying two months of data.
  *
@@ -16,6 +16,7 @@
  *   node scripts/send-monthly-report.mjs                  # report for last full calendar month, send + save
  *   node scripts/send-monthly-report.mjs --dry-run         # compute + print, skip send and snapshot write
  *   node scripts/send-monthly-report.mjs --month=2026-06   # override target month (testing/backfill)
+ *   node scripts/send-monthly-report.mjs --month=2026-06 --baseline  # write snapshot only, no email (seed MoM baseline)
  *
  * Required env vars (unless --dry-run): RESEND_API_KEY, REPORT_FROM, REPORT_TO
  * Optional env var: GITHUB_TOKEN (raises the GitHub Search API rate limit used for repo lookups)
@@ -25,7 +26,7 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { enrichWithAttribution } from './enrich-attribution.mjs';
 import { setAffiliations, setGhCompanies, setRoles } from '../js/state.js';
-import { affiliationFor } from '../js/affiliations.js';
+import { affiliationFor, affiliationsInWindow } from '../js/affiliations.js';
 import { roleFor } from '../js/roles.js';
 import { companyMatchesOrg, calcOrgConcentration } from '../js/attribution.js';
 import { fetchOrgRepos } from '../js/api.js';
@@ -33,16 +34,18 @@ import { num, pct } from '../js/utils.js';
 
 const BASE             = 'https://insights.linuxfoundation.org/api/widget';
 const PROJECT          = 'opentelemetry';
-const TARGET_ORG       = 'Datadog Inc.';
+const TARGET_ORG       = 'Dash0';
+const ORG_LABEL        = 'Dash0';
 const SNAPSHOT_DIR     = 'data/reports';
-const SNAPSHOT_PATH    = `${SNAPSHOT_DIR}/datadog-monthly-report.json`;
+const SNAPSHOT_PATH    = `${SNAPSHOT_DIR}/dash0-monthly-report.json`;
 const RESEND_ENDPOINT  = 'https://api.resend.com/emails';
-const TRACKER_URL      = 'https://otelcontribtracker.jcosta.dev/#organizations/30d/Datadog%2C%20Inc.';
+const TRACKER_URL      = 'https://otelcontribtracker.jcosta.dev/#organizations/30d/Dash0';
 const LEADERSHIP_ROLES = new Set(['maintainer', 'approver', 'triager']);
 const TOP_N            = 5;
 const ACTIVE_THRESHOLD = 10; // matches js/utils.js activeThreshold('30d')
 
 const DRY_RUN        = process.argv.includes('--dry-run');
+const BASELINE_ONLY  = process.argv.includes('--baseline');
 const monthArg       = process.argv.find(a => a.startsWith('--month='));
 const MONTH_OVERRIDE = monthArg ? monthArg.split('=')[1] : null;
 
@@ -135,16 +138,30 @@ export function computeGrowth(current, previous) {
   return { status: 'ok', value: ((current - previous) / previous) * 100 };
 }
 
-// ── Datadog attribution (mirrors js/attribution.js's contributorsForOrg) ─────
+// ── Target-org attribution (mirrors js/attribution.js's contributorsForOrg) ─────
 
-function datadogContributionsFor(c) {
+// `startDate`/`endDateExcl` bound the report window ([start, end) — exclusive end).
+function orgContributionsFor(c, startDate, endDateExcl) {
   if (c.attributedContributions?.length) {
     return c.attributedContributions
       .filter(a => companyMatchesOrg(a.company, TARGET_ORG))
       .reduce((s, a) => s + a.contributions, 0);
   }
-  const aff = affiliationFor(c.githubHandleArray);
-  return (aff && companyMatchesOrg(aff.company, TARGET_ORG)) ? c.contributions : 0;
+  const company = companyDuringWindow(
+    affiliationsInWindow(c.githubHandleArray, startDate, endDateExcl),
+    affiliationFor(c.githubHandleArray),
+  );
+  return (company && companyMatchesOrg(company, TARGET_ORG)) ? c.contributions : 0;
+}
+
+// Employer to credit for an unsplit contributor. When gitdm has exactly one range
+// covering the window, use it rather than the *current* company: the report window
+// is in the past, so someone who changed employers after month-end (or a backfill
+// via --month) would otherwise be credited to their new employer. Falls back to
+// the current affiliation (gitdm or GitHub profile) otherwise.
+export function companyDuringWindow(windowRanges, currentAff) {
+  if (windowRanges.length === 1) return windowRanges[0].company;
+  return currentAff?.company ?? null;
 }
 
 // Stable identity for a contributor across months, used as the snapshot map key
@@ -193,12 +210,12 @@ function contributorGrowthText(growth) {
 
 function concentrationText(concentration) {
   if (concentration.status === 'limited') return 'Not enough GitHub data to assess this month.';
-  return `${concentration.label} (HHI ${num(concentration.hhi)}) — top contributor is ${pct(concentration.top1Pct)} of Datadog's activity.`;
+  return `${concentration.label} (HHI ${num(concentration.hhi)}) — top contributor is ${pct(concentration.top1Pct)} of ${ORG_LABEL}'s activity.`;
 }
 
 function renderTextSummary(r) {
   const lines = [
-    `Datadog Inc. — OpenTelemetry contribution report — ${r.monthLabel}`,
+    `${ORG_LABEL} — OpenTelemetry contribution report — ${r.monthLabel}`,
     `Window: ${r.startDate} → ${r.endDate}`,
     '',
     `Total contributions: ${num(r.orgTotal)} (${growthText(r.growth)})`,
@@ -265,7 +282,7 @@ function renderEmailHtml(r) {
   <table role="presentation" width="100%" style="max-width:640px;margin:0 auto;background:#ffffff;border-radius:8px;overflow:hidden;border:1px solid #e2e8f0;">
     <tr>
       <td style="padding:20px 24px;background:#0f172a;">
-        <h1 style="margin:0;color:#ffffff;font-size:18px;">Datadog Inc. — OpenTelemetry contributions</h1>
+        <h1 style="margin:0;color:#ffffff;font-size:18px;">${ORG_LABEL} — OpenTelemetry contributions</h1>
         <p style="margin:4px 0 0;color:#94a3b8;font-size:13px;">${r.monthLabel} · ${r.startDate} → ${r.endDate}</p>
       </td>
     </tr>
@@ -294,7 +311,7 @@ function renderEmailHtml(r) {
     </tr>
     <tr>
       <td style="padding:0 24px 20px;">
-        <p style="margin:0;color:#64748b;font-size:13px;">Dig deeper into contributor details, company breakdowns and trends on the <a href="${TRACKER_URL}" style="color:#2563eb;">OTel × Datadog contributions tracker</a>.</p>
+        <p style="margin:0;color:#64748b;font-size:13px;">Dig deeper into contributor details, company breakdowns and trends on the <a href="${TRACKER_URL}" style="color:#2563eb;">OTel × ${ORG_LABEL} contributions tracker</a>.</p>
       </td>
     </tr>
   </table>
@@ -316,7 +333,7 @@ async function sendEmail(html, label) {
     headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({
       from, to: [to],
-      subject: `OTel × Datadog contribution report — ${label}`,
+      subject: `OTel × ${ORG_LABEL} contribution report — ${label}`,
       html,
     }),
   });
@@ -328,7 +345,7 @@ async function sendEmail(html, label) {
 async function main() {
   const { key: monthKey, startDate, endDate } = monthWindow(new Date(), MONTH_OVERRIDE);
   const label = monthLabel(monthKey);
-  console.log(`Datadog monthly report — ${label} (${startDate} → ${endDate})`);
+  console.log(`${ORG_LABEL} monthly report — ${label} (${startDate} → ${endDate})`);
 
   console.log('Loading affiliations / roles…');
   const affiliationsRaw = JSON.parse(readFileSync('data/affiliations.json', 'utf8'));
@@ -369,13 +386,13 @@ async function main() {
   const attributionEndDate = dayAfter(endDate);
   await enrichWithAttribution(contributors, startDate, attributionEndDate, affiliationsRaw, { apiGet: get, apiSleep: sleep });
 
-  const datadogContribs = contributors.data
-    .map(c => ({ ...c, contributions: datadogContributionsFor(c) }))
+  const orgContribs = contributors.data
+    .map(c => ({ ...c, contributions: orgContributionsFor(c, startDate, attributionEndDate) }))
     .filter(c => c.contributions > 0)
     .sort((a, b) => b.contributions - a.contributions);
 
   const orgEntry     = organizations.data.find(o => companyMatchesOrg(o.name, TARGET_ORG));
-  const summedTotal  = datadogContribs.reduce((s, c) => s + c.contributions, 0);
+  const summedTotal  = orgContribs.reduce((s, c) => s + c.contributions, 0);
   const orgTotal     = orgEntry ? orgEntry.contributions : summedTotal;
 
   const snapshot = loadSnapshot();
@@ -384,7 +401,7 @@ async function main() {
   // they contributed 0 last month (new), so the two cases need different fallbacks.
   const prevContributors = snapshot?.contributors ?? null;
 
-  const activeContribs     = datadogContribs.filter(c => c.contributions >= ACTIVE_THRESHOLD);
+  const activeContribs     = orgContribs.filter(c => c.contributions >= ACTIVE_THRESHOLD);
   const activeContributors = activeContribs.length;
   const activeContributorsList = activeContribs.map(c => ({
     name: c.name,
@@ -392,11 +409,11 @@ async function main() {
     contributions: c.contributions,
     growth: computeGrowth(c.contributions, prevContributors ? (prevContributors[contributorKey(c)] ?? 0) : null),
   }));
-  const concentration      = calcOrgConcentration(datadogContribs, orgTotal);
-  const leadershipCount    = datadogContribs.filter(c => LEADERSHIP_ROLES.has(roleFor(c.githubHandleArray))).length;
+  const concentration      = calcOrgConcentration(orgContribs, orgTotal);
+  const leadershipCount    = orgContribs.filter(c => LEADERSHIP_ROLES.has(roleFor(c.githubHandleArray))).length;
 
   console.log('Fetching repository activity via GitHub Search API…');
-  const { repos, truncated, failedCount } = await fetchOrgRepos(datadogContribs, TARGET_ORG, startDate, endDate, process.env.GITHUB_TOKEN);
+  const { repos, truncated, failedCount } = await fetchOrgRepos(orgContribs, TARGET_ORG, startDate, endDate, process.env.GITHUB_TOKEN);
   if (failedCount > 0) console.warn(`  ⚠ ${failedCount} contributor(s)' repo search failed — repo count/top repos are incomplete this month.`);
   const topRepos = repos.slice(0, TOP_N);
 
@@ -415,15 +432,19 @@ async function main() {
     return;
   }
 
-  console.log('Sending email via Resend…');
-  await sendEmail(renderEmailHtml(report), label);
+  if (BASELINE_ONLY) {
+    console.log(`\n${renderTextSummary(report)}\n\n--baseline: skipped email send, writing snapshot only.`);
+  } else {
+    console.log('Sending email via Resend…');
+    await sendEmail(renderEmailHtml(report), label);
+  }
   const contributorsSnapshot = {};
-  for (const c of datadogContribs) contributorsSnapshot[contributorKey(c)] = c.contributions;
+  for (const c of orgContribs) contributorsSnapshot[contributorKey(c)] = c.contributions;
   saveSnapshot({
     month: monthKey, totalContributions: orgTotal, activeContributors,
     contributors: contributorsSnapshot, generatedAt: new Date().toISOString(),
   });
-  console.log('Report sent and snapshot updated.');
+  console.log(BASELINE_ONLY ? 'Snapshot updated.' : 'Report sent and snapshot updated.');
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

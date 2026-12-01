@@ -11,7 +11,7 @@ Node.js ESM scripts that populate the `data/` directory. No `npm install` needed
 | `fetch-affiliations.mjs` | `data/affiliations.json` | None | Weekly |
 | `fetch-github-companies.mjs` | `data/github-companies.json` | `GITHUB_TOKEN` (required) | Weekly |
 | `fetch-roles.mjs` | `data/roles.json` | `GITHUB_TOKEN` with `read:org` | Weekly |
-| `send-monthly-report.mjs` | Email + `data/reports/datadog-monthly-report.json` | `RESEND_API_KEY`, `REPORT_FROM`, `REPORT_TO`; `GITHUB_TOKEN` optional | Monthly |
+| `send-monthly-report.mjs` | Email + `data/reports/dash0-monthly-report.json` | `RESEND_API_KEY`, `REPORT_FROM`, `REPORT_TO`; `GITHUB_TOKEN` optional | Monthly |
 
 `enrich-attribution.mjs` is a helper module imported by `fetch-data.mjs`. It is not an entry-point script and is not run directly.
 
@@ -132,15 +132,15 @@ GITHUB_TOKEN=ghp_xxx node scripts/fetch-roles.mjs
 
 ## send-monthly-report.mjs
 
-Sends a monthly Datadog Inc. contribution report email via Resend and writes `data/reports/datadog-monthly-report.json`.
+Sends a monthly Dash0 contribution report email via Resend and writes `data/reports/dash0-monthly-report.json`.
 
 **Inputs required (must exist before running):** `data/affiliations.json`, `data/github-companies.json`, `data/roles.json` — reused as-is, no separate fetch step.
 
-**Pipeline:** queries LF Insights directly for the previous full calendar month (not a rolling preset), reuses `enrichWithAttribution()` from `enrich-attribution.mjs` so contributors who changed employers mid-month are split accurately, then attributes contributions to Datadog Inc. using the same fuzzy company-matching (`companyMatchesOrg`) and role lookup (`roleFor`) the web app uses. Repository coverage comes from the GitHub Search API (`fetchOrgRepos`/`fetchContribRepos` from `js/api.js`, extended with an optional auth token for Node use).
+**Pipeline:** queries LF Insights directly for the previous full calendar month (not a rolling preset), reuses `enrichWithAttribution()` from `enrich-attribution.mjs` so contributors who changed employers mid-month are split accurately, then attributes contributions to Dash0 using the same fuzzy company-matching (`companyMatchesOrg`) and role lookup (`roleFor`) the web app uses. Repository coverage comes from the GitHub Search API (`fetchOrgRepos`/`fetchContribRepos` from `js/api.js`, extended with an optional auth token for Node use).
 
-The email lists every active Datadog contributor (`>= ACTIVE_THRESHOLD`/mo, matching `js/utils.js`'s `activeThreshold('30d')`), each with their own contribution count and % change vs. the prior month — not just a top-N slice.
+The email lists every active Dash0 contributor (`>= ACTIVE_THRESHOLD`/mo, matching `js/utils.js`'s `activeThreshold('30d')`), each with their own contribution count and % change vs. the prior month — not just a top-N slice.
 
-**Snapshot:** `data/reports/datadog-monthly-report.json` stores the prior month's `{ month, totalContributions, activeContributors, contributors }` — `contributors` maps each contributor's stable handle-array key (`contributorKey()`) to their contribution count that month — so month-over-month deltas (org-wide and per-contributor) don't require re-querying two months of data on every run. It is only overwritten after a successful email send, so a failed run doesn't corrupt the baseline used for the next comparison.
+**Snapshot:** `data/reports/dash0-monthly-report.json` stores the prior month's `{ month, totalContributions, activeContributors, contributors }` — `contributors` maps each contributor's stable handle-array key (`contributorKey()`) to their contribution count that month — so month-over-month deltas (org-wide and per-contributor) don't require re-querying two months of data on every run. It is only overwritten after a successful email send, so a failed run doesn't corrupt the baseline used for the next comparison.
 
 **Auth:** `RESEND_API_KEY`, `REPORT_FROM`, `REPORT_TO` (all required unless `--dry-run`). `GITHUB_TOKEN` is optional but raises the GitHub Search API rate limit for the repo lookup.
 
@@ -148,6 +148,7 @@ The email lists every active Datadog contributor (`>= ACTIVE_THRESHOLD`/mo, matc
 node scripts/send-monthly-report.mjs                  # report for the last full calendar month, send + save
 node scripts/send-monthly-report.mjs --dry-run         # compute + print to stdout, skip send and snapshot write
 node scripts/send-monthly-report.mjs --month=2026-06   # override the target month (testing/backfill)
+node scripts/send-monthly-report.mjs --month=2026-06 --baseline  # write the snapshot only, no email (seeds the MoM baseline)
 ```
 
 ---

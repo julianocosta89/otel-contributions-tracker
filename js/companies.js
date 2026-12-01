@@ -20,6 +20,8 @@ export const COMPANY_ALIASES = {
   'm i t':                             'massachusetts institute of technology',
   // "Elasticsearch Inc." affiliations should match the "Elastic" leaderboard org
   'elasticsearch':                     'elastic',
+  // GitHub profiles often list the org handle "@dash0hq" instead of "Dash0"
+  'dash0hq':                           'dash0',
 };
 
 export function resolveAlias(normalized) {

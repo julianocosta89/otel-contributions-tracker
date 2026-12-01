@@ -1,12 +1,21 @@
 #!/usr/bin/env node
 // Fetches GitHub profile company for contributors not covered by gitdm.
-// Uses `gh auth token` for authentication (5000 req/hr).
+// Uses GITHUB_TOKEN or `gh auth token` for authentication.
 // Saves incrementally to data/github-companies.json — safe to resume.
 //
 // Covers contributors from ALL time periods (not just 1y) so that
 // contributors active only in 2y/3y/all views also get company data.
-// Null entries are cleared each run so recently-updated profiles are
+// Null entries are re-checked each run so recently-updated profiles are
 // picked up on the next weekly refresh.
+//
+// Lookups are batched through the GraphQL API: one query resolves up to
+// BATCH_SIZE logins via aliased `user(login:)` fields and costs ~1 rate-limit
+// point, so a full refresh of several thousand handles is ~100 requests
+// instead of one REST call per handle.
+//
+// The script never sleeps past its time budget (MAX_RUNTIME_MIN, default 40):
+// if rate limited with a reset beyond the deadline, it saves what it has and
+// exits 0 so the workflow can still commit partial progress.
 
 import { execSync } from 'child_process';
 import { writeFileSync, readFileSync, existsSync } from 'fs';
@@ -18,8 +27,10 @@ const CACHE_PATH = join(__dirname, '../data/cache.json');
 const GITDM_PATH = join(__dirname, '../data/affiliations.json');
 const OUT_PATH   = join(__dirname, '../data/github-companies.json');
 
-// ms to wait between requests — stay well under secondary rate limit
-const DELAY_MS = 100;
+const BATCH_SIZE  = 100;  // logins per GraphQL query
+const DELAY_MS    = 500;  // between queries — keeps us clear of secondary limits
+const MAX_RETRIES = 5;
+const DEADLINE    = Date.now() + Number(process.env.MAX_RUNTIME_MIN || 40) * 60_000;
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
@@ -29,29 +40,83 @@ function getToken() {
   catch { throw new Error('No GitHub token found — set GITHUB_TOKEN or run: gh auth login'); }
 }
 
-async function fetchGitHubCompany(handle, token, retries = 3) {
-  const res = await fetch(`https://api.github.com/users/${encodeURIComponent(handle)}`, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
-    },
+class OutOfTime extends Error {}
+
+// Wait `ms` unless that would cross the deadline.
+async function waitOrBail(ms, why) {
+  if (Date.now() + ms > DEADLINE) {
+    throw new OutOfTime(`${why} — next attempt in ${Math.ceil(ms / 1000)}s is past the time budget`);
+  }
+  console.log(`  ${why} — waiting ${Math.ceil(ms / 1000)}s…`);
+  await sleep(ms);
+}
+
+function normalizeCompany(raw) {
+  const s = (raw || '').trim().replace(/^@/, '').trim();
+  return s || null;
+}
+
+// Returns Map<login, company|null> for every login that resolved definitively
+// (found, or NOT_FOUND). Logins that failed for other reasons are omitted so
+// they are retried on the next run.
+async function fetchBatch(logins, token, attempt = 0) {
+  const vars  = Object.fromEntries(logins.map((l, i) => [`l${i}`, l]));
+  const decls = logins.map((_, i) => `$l${i}: String!`).join(', ');
+  const body  = logins.map((_, i) => `u${i}: user(login: $l${i}) { company }`).join('\n');
+  const query = `query(${decls}) {\n${body}\nrateLimit { remaining resetAt }\n}`;
+
+  let res;
+  try {
+    res = await fetch('https://api.github.com/graphql', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, variables: vars }),
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch (e) {
+    if (attempt >= MAX_RETRIES) throw e;
+    await waitOrBail(2 ** attempt * 2000, `Network error (${e.message})`);
+    return fetchBatch(logins, token, attempt + 1);
+  }
+
+  const json = res.ok ? await res.json().catch(() => null) : null;
+  const rateLimited =
+    res.status === 403 || res.status === 429 ||
+    json?.errors?.some(e => e.type === 'RATE_LIMITED');
+
+  if (rateLimited) {
+    if (attempt >= MAX_RETRIES) throw new Error('Rate limited — giving up after retries');
+    const retryAfter = Number(res.headers.get('retry-after'));
+    const reset      = Number(res.headers.get('x-ratelimit-reset'));
+    const wait = retryAfter ? retryAfter * 1000
+               : reset      ? reset * 1000 - Date.now() + 2000
+               : 60_000;
+    await waitOrBail(Math.max(wait, 1000), 'Rate limited');
+    return fetchBatch(logins, token, attempt + 1);
+  }
+
+  if (!json?.data) {
+    if (attempt >= MAX_RETRIES) throw new Error(`GraphQL request failed: HTTP ${res.status}`);
+    await waitOrBail(2 ** attempt * 2000, `HTTP ${res.status}`);
+    return fetchBatch(logins, token, attempt + 1);
+  }
+
+  const notFound = new Set(
+    (json.errors || []).filter(e => e.type === 'NOT_FOUND').map(e => e.path?.[0])
+  );
+  const out = new Map();
+  logins.forEach((login, i) => {
+    const node = json.data[`u${i}`];
+    if (node) out.set(login, normalizeCompany(node.company));
+    else if (notFound.has(`u${i}`)) out.set(login, null);
+    // else: transient per-field error — leave unset so it is retried next run
   });
 
-  if (res.status === 404) return null;
-  if (res.status === 403 || res.status === 429) {
-    if (retries <= 0) throw new Error(`Rate limited — giving up on ${handle} after retries`);
-    const reset = res.headers.get('x-ratelimit-reset');
-    const wait  = reset ? (Number(reset) * 1000 - Date.now() + 2000) : 60_000;
-    console.log(`  Rate limited — waiting ${Math.ceil(wait/1000)}s…`);
-    await sleep(wait);
-    return fetchGitHubCompany(handle, token, retries - 1);
+  const rl = json.data.rateLimit;
+  if (rl && rl.remaining < 10) {
+    await waitOrBail(new Date(rl.resetAt).getTime() - Date.now() + 2000, 'Rate limit nearly exhausted');
   }
-  if (!res.ok) return null;
-
-  const data = await res.json();
-  const raw  = (data.company || '').trim().replace(/^@/, '').trim();
-  return raw || null;
+  return out;
 }
 
 async function main() {
@@ -59,17 +124,6 @@ async function main() {
   const cache     = JSON.parse(readFileSync(CACHE_PATH, 'utf8'));
   const gitdm     = JSON.parse(readFileSync(GITDM_PATH, 'utf8'));
   const existing  = existsSync(OUT_PATH) ? JSON.parse(readFileSync(OUT_PATH, 'utf8')) : {};
-
-  // Clear previously-null entries so contributors who have since set a company
-  // on their GitHub profile are picked up on this run.
-  let clearedNulls = 0;
-  for (const handle of Object.keys(existing)) {
-    if (existing[handle] === null) {
-      delete existing[handle];
-      clearedNulls++;
-    }
-  }
-  if (clearedNulls > 0) console.log(`Cleared ${clearedNulls} stale null entries for re-fetch`);
 
   // Collect unique contributors across ALL periods so that contributors
   // active only in 2y/3y/all views also get company data.
@@ -81,41 +135,48 @@ async function main() {
     }
   }
 
+  // Fetch: handles never seen, plus previously-null handles (re-check in case
+  // the profile now has a company). Nulls stay in the file until overwritten,
+  // so an interrupted run never loses data.
   const toFetch = [];
   for (const c of contribMap.values()) {
-    const handles = c.githubHandleArray || [];
-    const hasGitdm = handles.some(h => gitdm[h.toLowerCase()]);
-    if (hasGitdm) continue;
+    const handles = (c.githubHandleArray || []).map(h => h.toLowerCase());
+    if (handles.some(h => gitdm[h])) continue;
+    if (handles.some(h => existing[h])) continue; // already have a company
 
-    // Pick first handle not yet fetched (null means "fetched, no company")
-    const handle = handles.find(h => !(h.toLowerCase() in existing));
-    if (handle) toFetch.push(handle.toLowerCase());
+    const handle = handles.find(h => !(h in existing)) ?? handles.find(h => existing[h] === null);
+    if (handle) toFetch.push(handle);
   }
 
-  console.log(`${toFetch.length} handles to fetch (${Object.keys(existing).length} already cached, from ${contribMap.size} unique contributors across all periods)`);
+  const batches = Math.ceil(toFetch.length / BATCH_SIZE);
+  console.log(`${toFetch.length} handles to fetch in ${batches} GraphQL batches ` +
+              `(${Object.keys(existing).length} already cached, from ${contribMap.size} unique contributors across all periods)`);
 
-  let fetched = 0, found = 0;
-  for (const handle of toFetch) {
-    const company = await fetchGitHubCompany(handle, token);
-    existing[handle] = company; // null = no company, still record to skip next run
-    fetched++;
-    if (company) {
-      found++;
-      console.log(`  ${handle} -> ${company}`);
-    }
-
-    // Save every 50 requests
-    if (fetched % 50 === 0) {
+  let fetched = 0, found = 0, incomplete = false;
+  try {
+    for (let i = 0; i < toFetch.length; i += BATCH_SIZE) {
+      const batch  = toFetch.slice(i, i + BATCH_SIZE);
+      const result = await fetchBatch(batch, token);
+      for (const [handle, company] of result) {
+        if (company && !existing[handle]) {
+          found++;
+          console.log(`  ${handle} -> ${company}`);
+        }
+        existing[handle] = company;
+      }
+      fetched += batch.length;
       writeFileSync(OUT_PATH, JSON.stringify(existing, null, 2));
-      const remaining = toFetch.length - fetched;
-      console.log(`[${fetched}/${toFetch.length}] saved — ${found} companies found so far, ~${remaining} remaining`);
+      console.log(`[${fetched}/${toFetch.length}] saved — ${found} new companies so far`);
+      await sleep(DELAY_MS);
     }
-
-    await sleep(DELAY_MS);
+  } catch (e) {
+    if (!(e instanceof OutOfTime)) throw e;
+    incomplete = true;
+    console.warn(`::warning::Stopping early: ${e.message}. Remaining handles will be fetched next run.`);
   }
 
   writeFileSync(OUT_PATH, JSON.stringify(existing, null, 2));
-  console.log(`\nDone. ${found}/${fetched} handles had a company set.`);
+  console.log(`\n${incomplete ? 'Partial run' : 'Done'}. ${found} new companies across ${fetched} handles checked.`);
   console.log(`Saved to ${OUT_PATH}`);
 }
 

@@ -92,9 +92,11 @@ Fills affiliation gaps by fetching the GitHub profile company field for contribu
 - `data/cache.json` — contributor handles are sourced from all cached periods
 - `data/affiliations.json` — handles already covered by gitdm are skipped
 
-**Incremental / resumable:** Results are saved every 50 requests, so the script can be interrupted and restarted without losing progress. Handles already present in `github-companies.json` are not re-fetched unless their cached value is `null`; null entries are cleared each run so recently-updated GitHub profile companies can be picked up.
+**Batched via GraphQL:** Lookups go through the GraphQL API, 100 logins per query (aliased `user(login:)` fields, ~1 rate-limit point each). A full refresh of ~6k handles is ~65 requests and takes a few minutes.
 
-**Rate limiting:** 100ms delay between requests. On `429` or `403` responses, reads the `x-ratelimit-reset` header and waits accordingly.
+**Incremental / resumable:** Results are saved after every batch, so the script can be interrupted and restarted without losing progress. Handles with a company are not re-fetched; `null` entries are re-checked each run (but kept in the file until overwritten) so recently-updated GitHub profile companies can be picked up. Logins that fail with a transient per-field error are left unrecorded and retried next run.
+
+**Rate limiting:** 500ms delay between queries. On rate-limit responses, waits per `retry-after` / `x-ratelimit-reset` — but never past the time budget (`MAX_RUNTIME_MIN`, default 40). If the wait would cross it, the script saves progress, logs a warning, and exits 0 so the workflow still commits partial results.
 
 **Auth:** Requires a GitHub token with default scopes (public data access). Provide via env var or rely on the `gh` CLI's stored credentials.
 

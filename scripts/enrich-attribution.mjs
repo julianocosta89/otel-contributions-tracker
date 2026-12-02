@@ -77,7 +77,9 @@ export function clampRange(r, startDate, endDate) {
 // two adjacent sub-windows meeting at an interior split date would each include
 // that day's activity once, double-counting it across their "actual" sums.
 async function fetchSubPeriod(apiGet, apiSleep, swStart, swEnd, targetHandles) {
-  const LIMIT  = 200;
+  // LF Insights caps page size at 100 (since ~Nov 2026) and silently returns fewer
+  // rows than requested, so advance by what came back, not by what we asked for.
+  const LIMIT  = 100;
   const params = { startDate: swStart, endDate: subtractDay(swEnd), platform: 'all', activityType: 'all' };
   let   offset = 0, total = Infinity;
   const found     = new Map();
@@ -97,7 +99,8 @@ async function fetchSubPeriod(apiGet, apiSleep, swStart, swEnd, targetHandles) {
         }
       }
     }
-    offset += LIMIT;
+    if (items.length === 0) break;
+    offset += items.length;
     if (offset < total && remaining.size > 0) await apiSleep(150);
   }
 

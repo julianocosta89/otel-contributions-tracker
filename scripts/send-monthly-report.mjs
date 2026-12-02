@@ -73,14 +73,18 @@ async function get(path, params = {}) {
 }
 
 async function getAll(path, params = {}) {
-  const LIMIT = 200;
+  // LF Insights caps page size at 100 (since ~Nov 2026) and silently returns fewer
+  // rows than requested, so advance by what came back, not by what we asked for.
+  const LIMIT = 100;
   let offset = 0, total = Infinity;
   const all = [];
   while (offset < total) {
     const d = await get(path, { ...params, limit: LIMIT, offset });
-    all.push(...(d.data ?? []));
+    const items = d.data ?? [];
+    all.push(...items);
     total  = d.meta?.total ?? all.length;
-    offset += LIMIT;
+    if (items.length === 0) break;
+    offset += items.length;
     process.stdout.write(`\r  ${all.length} / ${total}`);
     if (offset < total) await sleep(150);
   }

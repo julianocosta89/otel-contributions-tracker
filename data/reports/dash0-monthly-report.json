@@ -1,15 +1,21 @@
 {
-  "month": "2026-11",
-  "totalContributions": 1266,
-  "activeContributors": 5,
+  "month": "2026-12",
+  "totalContributions": 1873,
+  "activeContributors": 8,
   "contributors": {
-    "julianocosta89": 440,
-    "mmanciop": 309,
-    "ocelotl": 251,
-    "mwear": 139,
-    "wpessers": 15,
-    "GuyMoses": 5,
-    "RaphaelManke": 3
+    "julianocosta89": 802,
+    "ocelotl": 550,
+    "mmanciop": 207,
+    "mwear": 194,
+    "basti1302": 54,
+    "carlosalberto": 28,
+    "wpessers": 18,
+    "juliafmorgado": 17,
+    "ayoisaiah": 7,
+    "GuyMoses": 7,
+    "gnurizen": 6,
+    "RaphaelManke": 3,
+    "brancz": 1
   },
-  "generatedAt": "2026-12-02T05:04:25.346Z"
+  "generatedAt": "2027-01-01T16:09:58.565Z"
 }
